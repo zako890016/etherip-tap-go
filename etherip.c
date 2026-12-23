@@ -9,6 +9,7 @@
 #include <netinet/ip.h>
 #include <netinet/ip6.h>
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <poll.h>
 
 #include "etherip.h"
@@ -45,13 +46,55 @@ static void on_signal(int s){
 
 static void print_usage(){
     printf("Usage\n");
-    printf("    etherip [OPTIONS] { ipv4 | ipv6 } dst <ip addr> src <ip addr> tap <tap if name> &\n");
+    printf("    etherip [OPTIONS] { ipv4 | ipv6 } dst <ip addr or domain> src <ip addr> tap <tap if name> &\n");
     printf("OPTIONS\n");
-    printf("    dst <ip addr>\t: set the destination ip address\n");
+    printf("    dst <ip addr or domain>\t: set the destination ip address or domain name\n");
     printf("    src <ip addr>\t: set the source ip address\n");
     printf("    tap <tap if name>\t: set the tap IF name\n");
     printf("    --mtu <mtu>\t\t: set mtu (Not a tunnel IF mtu). default: 1500\n");
 
+}
+
+static int resolve_dst(int domain, const char *dst, struct sockaddr_storage *dst_addr, char *resolved_ip, size_t resolved_ip_len){
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    int err;
+
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = domain;
+
+    err = getaddrinfo(dst, NULL, &hints, &res);
+    if(err != 0){
+        fprintf(stderr, "[ERROR]: Failed to resolve dst '%s': %s\n", dst, gai_strerror(err));
+        return -1;
+    }
+
+    memset(dst_addr, 0, sizeof(*dst_addr));
+    if(domain == AF_INET){
+        struct sockaddr_in *dst_addr4 = (struct sockaddr_in *)dst_addr;
+        struct sockaddr_in *res_addr4 = (struct sockaddr_in *)res->ai_addr;
+
+        dst_addr4->sin_family = AF_INET;
+        dst_addr4->sin_addr = res_addr4->sin_addr;
+        dst_addr4->sin_port = htons(ETHERIP_PROTO_NUM);
+        if(resolved_ip && resolved_ip_len > 0){
+            inet_ntop(AF_INET, &dst_addr4->sin_addr, resolved_ip, resolved_ip_len);
+        }
+    }
+    else if(domain == AF_INET6){
+        struct sockaddr_in6 *dst_addr6 = (struct sockaddr_in6 *)dst_addr;
+        struct sockaddr_in6 *res_addr6 = (struct sockaddr_in6 *)res->ai_addr;
+
+        dst_addr6->sin6_family = AF_INET6;
+        dst_addr6->sin6_addr = res_addr6->sin6_addr;
+        dst_addr6->sin6_port = htons(ETHERIP_PROTO_NUM);
+        if(resolved_ip && resolved_ip_len > 0){
+            inet_ntop(AF_INET6, &dst_addr6->sin6_addr, resolved_ip, resolved_ip_len);
+        }
+    }
+
+    freeaddrinfo(res);
+    return 0;
 }
 
 static void *recv_handlar(void *args){
@@ -254,7 +297,8 @@ int main(int argc, char **argv){
 
     int domain;
     char src[IPv6_ADDR_STR_LEN];
-    char dst[IPv6_ADDR_STR_LEN];
+    char dst[NI_MAXHOST];
+    char dst_ip[INET6_ADDRSTRLEN];
     char tap_name[IFNAMSIZ];
     int mtu = 1500;
     int tap_fd;
@@ -274,18 +318,43 @@ int main(int argc, char **argv){
             domain = AF_INET6;
         }
         if(strcmp(argv[i], "dst") == 0){
+            if(i + 1 >= argc){
+                fprintf(stderr, "[ERROR]: Missing argument for dst.\n");
+                return 1;
+            }
+            if(snprintf(dst, sizeof(dst), "%s", argv[++i]) >= (int)sizeof(dst)){
+                fprintf(stderr, "[ERROR]: dst is too long.\n");
+                return 1;
+            }
             required_arg_cnt++;
-            strcpy(dst, argv[++i]);
         }
         if(strcmp(argv[i], "src") == 0){
+            if(i + 1 >= argc){
+                fprintf(stderr, "[ERROR]: Missing argument for src.\n");
+                return 1;
+            }
+            if(snprintf(src, sizeof(src), "%s", argv[++i]) >= (int)sizeof(src)){
+                fprintf(stderr, "[ERROR]: src is too long.\n");
+                return 1;
+            }
             required_arg_cnt++;
-            strcpy(src, argv[++i]);
         }
         if(strcmp(argv[i], "tap") == 0){
+            if(i + 1 >= argc){
+                fprintf(stderr, "[ERROR]: Missing argument for tap.\n");
+                return 1;
+            }
+            if(snprintf(tap_name, sizeof(tap_name), "%s", argv[++i]) >= (int)sizeof(tap_name)){
+                fprintf(stderr, "[ERROR]: tap interface name is too long.\n");
+                return 1;
+            }
             required_arg_cnt++;
-            strcpy(tap_name, argv[++i]);
         }
         if(strcmp(argv[i], "--mtu") == 0){
+            if(i + 1 >= argc){
+                fprintf(stderr, "[ERROR]: Missing argument for --mtu.\n");
+                return 1;
+            }
             mtu = atoi(argv[++i]);
         }
         if(strcmp(argv[i], "-h") == 0){
@@ -332,21 +401,11 @@ int main(int argc, char **argv){
     }
     
     struct sockaddr_storage dst_addr;
-    if(domain == AF_INET){
-        struct sockaddr_in *dst_addr4;
-        dst_addr4 = (struct sockaddr_in *)&dst_addr;
-
-        dst_addr4->sin_family = AF_INET;
-        inet_pton(AF_INET, dst, &dst_addr4->sin_addr.s_addr);
-        dst_addr4->sin_port  = htons(ETHERIP_PROTO_NUM);
-    }
-    else if(domain == AF_INET6){
-        struct sockaddr_in6 *dst_addr6;
-        dst_addr6 = (struct sockaddr_in6 *)&dst_addr;
-
-        dst_addr6->sin6_family = AF_INET6;
-        inet_pton(AF_INET6, dst, &dst_addr6->sin6_addr.s6_addr);
-	    dst_addr6->sin6_port = htons(ETHERIP_PROTO_NUM);
+    memset(dst_ip, 0, sizeof(dst_ip));
+    if(resolve_dst(domain, dst, &dst_addr, dst_ip, sizeof(dst_ip)) == -1){
+        sock_close(sock_fd);
+        tap_close(tap_fd);
+        return 1;
     }
 
     // start threads
@@ -357,7 +416,11 @@ int main(int argc, char **argv){
     struct send_handlar_args send_args = {domain, sock_fd, tap_fd, &dst_addr};
     pthread_create(&threads[1], NULL, send_handlar, &send_args);
 
-    fprintf(stdout, "[INFO]: Started etherip. dst: %s src: %s\n", dst, src);
+    if(strcmp(dst, dst_ip) == 0){
+        fprintf(stdout, "[INFO]: Started etherip. dst: %s src: %s\n", dst, src);
+    } else {
+        fprintf(stdout, "[INFO]: Started etherip. dst: %s (%s) src: %s\n", dst, dst_ip, src);
+    }
 
     if(pthread_join(threads[0], NULL) == 0){
         fprintf(stderr, "[ERROR]: Stopped recv_handlar\n");

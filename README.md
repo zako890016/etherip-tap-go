@@ -17,6 +17,9 @@ sudo ip tuntap add mode tap dev tap0
 sudo ip link set up dev tap0
 sudo ip addr add 192.168.1.2/24 dev tap0
 sudo etherip ipv4 dst 10.10.10.1 src 192.168.10.2 tap tap0
+
+// dst also accepts a domain name
+sudo etherip ipv4 dst example.com src 192.168.10.2 tap tap0
 ```
 
 ## uninstall
